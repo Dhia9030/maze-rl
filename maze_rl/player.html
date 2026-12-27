@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maze escape</title>
+<style>
+  :root { --bg:#f4f5f7; --panel:#fff; --ink:#1d2330; --soft:#5c6475; --line:#d9dde5; --learn:#b95205; --win:#12805c; --me:#283c96; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14171e; --panel:#1e232d; --ink:#e9ecf2; --soft:#a0a8b8; --line:#353c4a; --learn:#ff9a4a; --win:#45c796; --me:#8fa3ff; } }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,"Segoe UI",sans-serif; }
+  main { max-width:1120px; margin:0 auto; padding:24px 16px; }
+  h1 { font-size:1.5rem; margin:0; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; margin-bottom:12px; }
+  button, select, .file { font:inherit; color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px 14px; cursor:pointer; }
+  select { padding:7px 6px; }
+  button:hover, .file:hover { border-color:var(--soft); }
+  button:disabled { opacity:.5; cursor:default; }
+  :focus-visible, .file:focus-within { outline:3px solid var(--me); outline-offset:2px; }
+  .file { position:relative; }
+  .file input { position:absolute; opacity:0; width:1px; height:1px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  #drop { border:2px dashed var(--line); border-radius:12px; padding:64px 20px; text-align:center; background:var(--panel); }
+  body.over #drop { border-color:var(--me); }
+  #message { margin:0 0 12px; min-height:1.5em; color:var(--soft); }
+  #message.bad { color:var(--learn); }
+  #stage { display:grid; grid-template-columns:minmax(0,1fr) 270px; gap:20px; align-items:start; }
+  @media (max-width:800px) { #stage { grid-template-columns:minmax(0,1fr); } }
+  canvas { display:block; max-width:100%; max-height:72vh; margin:0 auto; border-radius:8px; background:#fff; }
+  canvas.picking { cursor:crosshair; }
+  #controls { margin-top:12px; }
+  #seek { flex:1; min-width:140px; accent-color:var(--me); }
+  #play { min-width:84px; }
+  #count { font-variant-numeric:tabular-nums; color:var(--soft); }
+  #summary { margin:0 0 14px; color:var(--soft); }
+  #summary strong { color:var(--ink); }
+  #runs { list-style:none; margin:0 0 16px; padding:0; display:grid; gap:6px; }
+  #runs button { width:100%; display:flex; justify-content:space-between; font-variant-numeric:tabular-nums; }
+  #runs button[aria-current=true] { border-color:var(--learn); box-shadow:inset 0 0 0 1px var(--learn); }
+  #runs button.final[aria-current=true] { border-color:var(--win); box-shadow:inset 0 0 0 1px var(--win); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Maze escape</h1>
+    <div class="row" id="inputs" hidden>
+      <label class="file">Choose a maze picture<input type="file" id="file" accept="image/*"></label>
+      <button id="sample">Random maze</button>
+    </div>
+  </header>
+  <p id="message" role="status"></p>
+  <div id="drop" hidden>Drop a maze picture here, paste one, or use the buttons above.</div>
+  <div id="stage" hidden>
+    <div>
+      <canvas id="view"></canvas>
+      <div class="row" id="controls">
+        <button id="play">Pause</button>
+        <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Position in this run">
+        <span id="count"></span>
+        <label>Speed <select id="speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+      </div>
+    </div>
+    <aside>
+      <p id="summary"></p>
+      <ol id="runs"></ol>
+      <div class="row" id="extras" hidden>
+        <button id="pick">Set start and exit</button>
+        <button id="video">Download MP4</button>
+      </div>
+    </aside>
+  </div>
+</main>
+<script>
+const embedded = /*REPLAY*/null;
+const $ = id => document.getElementById(id);
+const view = $("view"), ctx = view.getContext("2d");
+const trail = document.createElement("canvas"), tctx = trail.getContext("2d");
+let R = null, picture = null, run = 0, at = 0, drawn = 0, hold = 0, playing = true, before = 0;
+let upload = null, picks = null, job = 0;
+
+function say(text, bad) { $("message").textContent = text; $("message").className = bad ? "bad" : ""; }
+
+async function show(replay) {
+  const img = new Image();
+  img.src = replay.image;
+  await img.decode();
+  R = replay; picture = img; picks = null;
+  view.classList.remove("picking");
+  view.width = trail.width = R.width; view.height = trail.height = R.height;
+  $("drop").hidden = true; $("stage").hidden = false;
+  const first = R.runs[0].path.length - 1, last = R.runs.at(-1).path.length - 1;
+  $("summary").innerHTML = `The first attempt took <strong>${first.toLocaleString()}</strong> steps. After <strong>${R.attempts}</strong> attempts the agent escapes in <strong>${last.toLocaleString()}</strong>` +
+    (last === R.shortest ? ", the shortest route on its map." : `; the shortest route is ${R.shortest.toLocaleString()}.`);
+  $("runs").replaceChildren(...R.runs.map((r, i) => {
+    const li = document.createElement("li"), b = document.createElement("button");
+    const name = document.createElement("span"), steps = document.createElement("span");
+    name.textContent = r.name; steps.textContent = `${(r.path.length - 1).toLocaleString()} steps`;
+    b.append(name, steps); b.classList.toggle("final", r.final);
+    b.onclick = () => { select(i); setPlaying(true); };
+    li.append(b); return li;
+  }));
+  say(`Start and exit: ${R.endpoints}.`);
+  select(0); setPlaying(true);
+}
+
+function select(i) {
+  run = i; at = hold = 0; clearTrail();
+  [...$("runs").querySelectorAll("button")].forEach((b, k) => b.setAttribute("aria-current", k === i));
+}
+function clearTrail() { drawn = 0; tctx.clearRect(0, 0, trail.width, trail.height); }
+function setPlaying(on) { playing = on; $("play").textContent = on ? "Pause" : "Play"; }
+
+function ring(node, colour) {
+  const [x, y] = R.nodes[node];
+  ctx.beginPath(); ctx.arc(x, y, R.corridor * .38, 0, 7);
+  ctx.lineWidth = Math.max(2, R.corridor * .12); ctx.strokeStyle = colour; ctx.stroke();
+}
+
+function draw() {
+  const r = R.runs[run], path = r.path, last = path.length - 1, i = Math.min(last, Math.floor(at));
+  if (i < drawn) clearTrail();
+  if (i > drawn) {
+    tctx.strokeStyle = r.final ? "#12a06c" : "#f5781e";
+    tctx.lineWidth = Math.max(2, R.corridor * .3); tctx.lineCap = tctx.lineJoin = "round";
+    tctx.beginPath(); tctx.moveTo(...R.nodes[path[drawn]]);
+    while (drawn < i) tctx.lineTo(...R.nodes[path[++drawn]]);
+    tctx.stroke();
+  }
+  ctx.drawImage(picture, 0, 0, view.width, view.height);
+  ctx.globalAlpha = .65; ctx.drawImage(trail, 0, 0); ctx.globalAlpha = 1;
+  ring(R.start, "#12a06c"); ring(R.goal, "#dc3c3c");
+  const a = R.nodes[path[i]], b = R.nodes[path[Math.min(last, i + 1)]], f = at - i;
+  const x = a[0] + (b[0] - a[0]) * f, y = a[1] + (b[1] - a[1]) * f, s = Math.max(4, R.corridor * .36);
+  const dx = Math.sign(b[0] - a[0]), dy = Math.sign(b[1] - a[1]);
+  ctx.fillStyle = "#283c96"; ctx.beginPath(); ctx.arc(x, y, s, 0, 7); ctx.fill();
+  for (const side of [-1, 1]) {
+    const ex = x + side * s * .4, ey = y - s * .15;
+    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(ex, ey, s * .28, 0, 7); ctx.fill();
+    ctx.fillStyle = "#111"; ctx.beginPath(); ctx.arc(ex + dx * s * .12, ey + dy * s * .12, s * .14, 0, 7); ctx.fill();
+  }
+  $("seek").value = last ? at / last * 1000 : 1000;
+  $("count").textContent = `step ${i.toLocaleString()} / ${last.toLocaleString()}`;
+}
+
+function tick(now) {
+  const dt = Math.min(.1, (now - before) / 1000); before = now;
+  if (R && !picks) {
+    const r = R.runs[run], last = r.path.length - 1;
+    if (playing) {
+      at = Math.min(last, at + dt * last / r.seconds * $("speed").value);
+      if (at >= last) {
+        if (run === R.runs.length - 1) setPlaying(false);
+        else if ((hold += dt) > .7) select(run + 1);
+      }
+    }
+    draw();
+  }
+  requestAnimationFrame(tick);
+}
+
+$("play").onclick = () => {
+  if (!playing && run === R.runs.length - 1 && at >= R.runs[run].path.length - 1) select(0);
+  setPlaying(!playing);
+};
+$("seek").oninput = e => { setPlaying(false); hold = 0; at = e.target.value / 1000 * (R.runs[run].path.length - 1); };
+
+// upload (app.py only)
+async function solve(blob, ends = "") {
+  const mine = ++job;
+  say("Reading the maze and training the agent…");
+  try {
+    const res = await fetch("/solve" + ends, { method: "POST", body: blob });
+    const body = await res.json();
+    if (mine !== job) return;
+    if (!res.ok) throw new Error(body.error || "Something went wrong.");
+    upload = blob;
+    await show(body);
+  } catch (e) {
+    if (mine !== job) return;
+    picks = null; view.classList.remove("picking"); say(e.message, true);
+  }
+}
+if (embedded) show(embedded);
+else {
+  $("inputs").hidden = $("drop").hidden = $("extras").hidden = false;
+  $("file").onchange = e => { if (e.target.files[0]) solve(e.target.files[0]); e.target.value = ""; };
+  $("sample").onclick = async () => solve(await (await fetch("/sample.png?seed=" + Math.floor(Math.random() * 1e6))).blob());
+  addEventListener("dragover", e => { e.preventDefault(); document.body.classList.add("over"); });
+  addEventListener("dragleave", () => document.body.classList.remove("over"));
+  addEventListener("drop", e => { e.preventDefault(); document.body.classList.remove("over"); if (e.dataTransfer.files[0]) solve(e.dataTransfer.files[0]); });
+  addEventListener("paste", e => { const f = [...e.clipboardData.files].find(f => f.type.startsWith("image/")); if (f) solve(f); });
+  $("pick").onclick = () => {
+    picks = []; view.classList.add("picking");
+    ctx.drawImage(picture, 0, 0, view.width, view.height);
+    say("Click where the agent starts.");
+  };
+  view.onclick = e => {
+    if (!picks || picks.length > 1) return;
+    const box = view.getBoundingClientRect();
+    const x = (e.clientX - box.left) / box.width * view.width, y = (e.clientY - box.top) / box.height * view.height;
+    picks.push(`${(x / R.scale).toFixed(1)},${(y / R.scale).toFixed(1)}`);
+    ctx.fillStyle = picks.length > 1 ? "#dc3c3c" : "#12a06c";
+    ctx.beginPath(); ctx.arc(x, y, Math.max(4, R.corridor * .36), 0, 7); ctx.fill();
+    if (picks.length === 1) say("Now click the exit.");
+    else solve(upload, `?start=${picks[0]}&goal=${picks[1]}`);
+  };
+  $("video").onclick = async () => {
+    $("video").disabled = true; $("video").textContent = "Rendering…";
+    try {
+      const res = await fetch("/video.mp4");
+      if (!res.ok) throw new Error("The video could not be made.");
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(await res.blob()); a.download = "maze_escape.mp4"; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    } catch (e) { say(e.message, true); }
+    $("video").disabled = false; $("video").textContent = "Download MP4";
+  };
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
